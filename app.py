@@ -1,9 +1,14 @@
 import io
 import re
+from datetime import date
+from pathlib import Path
 from typing import Literal
 
 import streamlit as st
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches, Pt
 from docx.table import Table
 from google import genai
 from pydantic import BaseModel
@@ -103,6 +108,87 @@ def read_pdf(data):
     return "\n".join(page.extract_text() or "" for page in pages).strip()
 
 
+TEMPLATE = Path(__file__).with_name("Proposal_Template_Telecom.docx")
+
+
+def clean(value):
+    """Remove control characters that Word cannot store."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value or ""))
+
+
+def add_borders(table):
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        line = OxmlElement(f"w:{edge}")
+        line.set(qn("w:val"), "single")
+        line.set(qn("w:sz"), "4")
+        borders.append(line)
+    table._tbl.tblPr.append(borders)
+
+
+def add_matrix(doc, marker, rows):
+    table = doc.add_table(rows=1, cols=4)
+    add_borders(table)
+    heads = ["ID", "Requirement", "Addressed in", "Status"]
+    for cell, head in zip(table.rows[0].cells, heads):
+        cell.paragraphs[0].add_run(head).bold = True
+    repeat = OxmlElement("w:tblHeader")
+    table.rows[0]._tr.get_or_add_trPr().append(repeat)
+    for row in rows:
+        section = row["Section"]
+        if section == "Unplaced":
+            section = "UNPLACED - review"
+        values = [row["ID"], row["Requirement"], section, row["Status"]]
+        for cell, value in zip(table.add_row().cells, values):
+            cell.text = clean(value)
+    widths = (0.8, 3.2, 1.4, 0.9)
+    table.autofit = False
+    for column, width in zip(table.columns, widths):
+        column.width = Inches(width)
+    for table_row in table.rows:
+        for cell, width in zip(table_row.cells, widths):
+            cell.width = Inches(width)
+            for run in cell.paragraphs[0].runs:
+                run.font.size = Pt(9)
+    marker._p.addprevious(table._tbl)
+    marker._p.getparent().remove(marker._p)
+
+
+def build_proposal(rows, fields):
+    doc = Document(str(TEMPLATE))
+    for para in list(doc.paragraphs):
+        text = para.text.strip()
+        if text.startswith("Guidance:"):
+            para._p.getparent().remove(para._p)
+            continue
+        tag = re.fullmatch(r"\{\{(\w+)\}\}", text)
+        key = tag.group(1) if tag else None
+        if key == "compliance_matrix":
+            add_matrix(doc, para, rows)
+        elif key in SECTIONS:
+            matched = [r for r in rows if r["Section"] == SECTIONS[key]]
+            for row in matched:
+                item = para.insert_paragraph_before("")
+                item.add_run(clean(f"{row['ID']}: ")).bold = True
+                item.add_run(clean(row["Requirement"]))
+                if row["Drafting note"]:
+                    note = para.insert_paragraph_before("")
+                    note.paragraph_format.left_indent = Inches(0.4)
+                    note.add_run(clean("To address: " + row["Drafting note"])).italic = True
+            if matched:
+                para._p.getparent().remove(para._p)
+            else:
+                para.text = "[To be completed]"
+        else:
+            for name, value in fields.items():
+                text = text.replace("{{" + name + "}}", clean(value) or "[To be completed]")
+            if text != para.text.strip():
+                para.text = text
+    output = io.BytesIO()
+    doc.save(output)
+    return output.getvalue()
+
+
 st.set_page_config(page_title="Proposal Generator", layout="centered")
 st.title("Turn an RFP into a proposal outline")
 st.caption("Step 1: Upload  →  Step 2: Review  →  Step 3: Download")
@@ -150,3 +236,21 @@ if "rows" in st.session_state:
     rows = st.session_state["reviewed"]
     unplaced = sum(row["Section"] == "Unplaced" for row in rows)
     st.info(f"{len(rows)} requirements found, {unplaced} unplaced.")
+
+    st.subheader("Step 3: Download")
+    fields = {
+        name: st.session_state[name]
+        for name in ("proposal_title", "client_name", "vendor_name", "rfp_reference")
+    }
+    fields["proposal_date"] = date.today().strftime("%d %B %Y")
+    try:
+        st.download_button(
+            "Download Word proposal",
+            build_proposal(rows, fields),
+            file_name="Proposal_Outline.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="primary",
+            use_container_width=True,
+        )
+    except Exception as error:
+        st.error(f"Could not create the Word file: {error}")
